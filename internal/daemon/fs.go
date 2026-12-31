@@ -88,6 +88,16 @@ func fsList(p proto.FSListParams) (proto.FSList, error) {
 			out.Entries[i].Ignored = ignored[out.Entries[i].Name]
 		}
 	}
+	// Folders stay first. A folder's sort time is the newest file below it,
+	// not its own: changing a name or an empty folder's metadata must not
+	// outrank a file nested deep in it. Errors only fall back to the entry's
+	// own time, never turn an otherwise readable listing into an error.
+	modTimes := map[string]int64{}
+	if p.Sort == "mtime-asc" || p.Sort == "mtime-desc" {
+		for _, e := range out.Entries {
+			modTimes[e.Name] = newestFileTime(filepath.Join(dir, e.Name))
+		}
+	}
 	slices.SortFunc(out.Entries, func(a, b proto.FSEntry) int {
 		if a.Dir != b.Dir {
 			if a.Dir {
@@ -95,9 +105,132 @@ func fsList(p proto.FSListParams) (proto.FSList, error) {
 			}
 			return 1
 		}
-		return strings.Compare(strings.ToLower(a.Name), strings.ToLower(b.Name))
+		// Keep the empty sort's original comparator, including equal folded
+		// names, so old clients and the default Files tab do not change order.
+		if p.Sort == "" || p.Sort == "name-asc" {
+			return strings.Compare(strings.ToLower(a.Name), strings.ToLower(b.Name))
+		}
+		cmp := 0
+		switch p.Sort {
+		case "name-desc":
+			cmp = strings.Compare(strings.ToLower(b.Name), strings.ToLower(a.Name))
+		case "mtime-asc", "mtime-desc":
+			switch {
+			case modTimes[a.Name] < modTimes[b.Name]:
+				cmp = -1
+			case modTimes[a.Name] > modTimes[b.Name]:
+				cmp = 1
+			}
+			if p.Sort == "mtime-desc" {
+				cmp = -cmp
+			}
+		default:
+			return strings.Compare(strings.ToLower(a.Name), strings.ToLower(b.Name))
+		}
+		if cmp == 0 {
+			return strings.Compare(strings.ToLower(a.Name), strings.ToLower(b.Name))
+		}
+		return cmp
 	})
 	return out, nil
+}
+
+// newestFileTime returns a path's own time when it cannot be inspected. A
+// real directory uses its newest descendant file; an unreadable nested
+// directory contributes its own time. Symlinked directories are not walked
+// or counted as files, so a link cycle cannot make the scan hang.
+func newestFileTime(p string) int64 {
+	st, err := os.Lstat(p)
+	if err != nil {
+		return 0
+	}
+	if st.Mode()&os.ModeSymlink != 0 {
+		// A link is not a directory to walk recursively. Its own mtime is
+		// the silent fallback, while fsList's top-level Stat still detects
+		// a symlink to a directory for the entry's Dir flag.
+		return st.ModTime().UnixNano()
+	}
+	if !st.IsDir() {
+		return st.ModTime().UnixNano()
+	}
+	if skippedBySort(filepath.Base(p), filepath.Dir(p)) {
+		return st.ModTime().UnixNano()
+	}
+	newest, found := newestDescendantFile(p)
+	if !found {
+		return st.ModTime().UnixNano()
+	}
+	return newest
+}
+
+// skippedBySort says which VCS, SDK and package-manager trees do not count
+// as a folder's files when sorting by modification time. A dependency tree's
+// own mtime is still used when it is a listed entry.
+func skippedBySort(name, parent string) bool {
+	switch name {
+	case ".git", ".hg", ".svn",
+		"node_modules", "bower_components", ".pnpm-store", ".npm", ".yarn", ".bun",
+		"vendor", ".cargo", ".rustup", "target",
+		".gradle", ".m2", ".ivy2", ".sdkman", ".nvm", ".volta", ".asdf",
+		".pyenv", ".venv", "venv", "__pycache__", "site-packages", "dist-packages",
+		".tox", ".nox", ".cache", ".deno", ".dotnet", ".gem", ".composer", ".nuget",
+		".pub-cache":
+		return true
+	case "mod":
+		return filepath.Base(parent) == "pkg"
+	}
+	return false
+}
+
+// newestDescendantFile scans real directories only. An unreadable directory
+// contributes its own mtime, and an entry that cannot be inspected is silent:
+// neither case turns an otherwise readable listing into an error.
+func newestDescendantFile(dir string) (int64, bool) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		st, statErr := os.Lstat(dir)
+		if statErr != nil {
+			return 0, false
+		}
+		return st.ModTime().UnixNano(), true
+	}
+	var newest int64
+	found := false
+	for _, e := range entries {
+		if e.IsDir() && skippedBySort(e.Name(), dir) {
+			continue
+		}
+		p := filepath.Join(dir, e.Name())
+		st, err := os.Lstat(p)
+		if err != nil {
+			continue
+		}
+		if st.Mode()&os.ModeSymlink != 0 {
+			// Do not follow links while scanning descendants. A link to a
+			// directory contributes no descendant file; a link to a file uses
+			// its own mtime rather than the target's.
+			if target, err := os.Stat(p); err == nil && target.IsDir() {
+				continue
+			}
+			at := st.ModTime().UnixNano()
+			if !found || at > newest {
+				newest, found = at, true
+			}
+			continue
+		}
+		if st.IsDir() {
+			at, ok := newestDescendantFile(p)
+			if ok && (!found || at > newest) {
+				newest, found = at, true
+			}
+			continue
+		}
+		at := st.ModTime().UnixNano()
+		if !found || at > newest {
+			newest, found = at, true
+		}
+	}
+	return newest, found
 }
 
 func fsStat(p proto.FSStatParams) proto.FSStat {

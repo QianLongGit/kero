@@ -117,6 +117,46 @@ func filesKey(h *host, p string) string { return h.name + "\x00" + p }
 // in the viewer: off until the user turns it on.
 func (a *App) filesPreview() bool { return a.prefs.FilesPreview != nil && *a.prefs.FilesPreview }
 
+// filesSort is the global order of the Files tab's tree. Empty keeps the
+// daemon's default, folders first by case-insensitive name ascending.
+func (a *App) filesSort() string {
+	return a.prefs.FilesSort
+}
+
+// filesSortButton offers the Files tab's global order. The choice is saved
+// after the view is built, and the generation change lists the tree anew.
+func (a *App) filesSortButton(c *ui.Context, pal *palette) {
+	b := ui.ButtonBase(c.Key("files-sort")).Size(28, 26).Radius(6).Center().TextColor(pal.textMuted).
+		Label(locales.FilesSort()).Tooltip(locales.FilesSort())
+	if b.Hovered() {
+		b.Background(pal.rowHover).TextColor(pal.text)
+	}
+	sort := a.filesSort()
+	if sort == "" {
+		sort = "name-asc"
+	}
+	b.Menu(func(m *ui.Menu) {
+		for _, choice := range []struct {
+			value string
+			label string
+		}{
+			{"name-asc", locales.FilesSortNameAsc()},
+			{"name-desc", locales.FilesSortNameDesc()},
+			{"mtime-asc", locales.FilesSortModifiedAsc()},
+			{"mtime-desc", locales.FilesSortModifiedDesc()},
+		} {
+			if m.Item(choice.label).Checked(sort == choice.value).Chosen() {
+				a.defer_(func() {
+					a.prefs.FilesSort = choice.value
+					a.savePrefs()
+					a.side.files.gen++
+				})
+			}
+		}
+	})
+	b.Children(func() { ui.Icon(c, sortIcon).Size(16, 16) })
+}
+
 // filesRoot is the folder the Files tab shows, and the pane it is of: the
 // directory the pane the user is in works in (WorkDir), where a cd within
 // the pane moves the tree. The worktree (withGit) only tells the listings
@@ -162,13 +202,15 @@ func (a *App) filesSide(c *ui.Context, pal *palette, s *proto.Session) {
 	}
 	// The folders shown, listed again as the worktree's status changes,
 	// as the tab shows anew, and every few seconds while an agent works,
-	// a few at a time.
+	// a few at a time. The saved order is a global Files preference,
+	// not a property of one pane or one folder.
+	sort := a.filesSort()
 	list := func(dir string) *dirList {
 		l := fs.dirs[filesKey(h, dir)]
 		stale := l == nil || !l.busy && (l.stamp != stamp || l.gen != fs.gen || working && time.Since(l.fetched) > 5*time.Second)
 		if stale && asking < 4 && h.cl != nil {
 			asking++
-			l = a.fetchDir(h, dir, p.Git != nil, stamp)
+			l = a.fetchDir(h, dir, p.Git != nil, stamp, sort)
 		}
 		return l
 	}
@@ -233,6 +275,7 @@ func (a *App) filesSide(c *ui.Context, pal *palette, s *proto.Session) {
 		}
 		iconButton(c, "new-file", newFileIcon, locales.FilesNewFile(), pal, func() { a.startCreate(s, p.ID, root, "", false) })
 		iconButton(c, "new-folder", newFolderIcon, locales.FilesNewFolder(), pal, func() { a.startCreate(s, p.ID, root, "", true) })
+		a.filesSortButton(c, pal)
 		iconButton(c, "fold-folders", collapseIcon, locales.FilesCollapseFolders(), pal, func() {
 			prefix := filesKey(h, root)
 			for k := range fs.open {
@@ -494,7 +537,7 @@ func (a *App) openInPane(pane, path string) {
 
 // fetchDir asks kerod for a folder's entries, dotfiles too, marking what
 // git ignores in a worktree.
-func (a *App) fetchDir(h *host, dir string, ignored bool, stamp string) *dirList {
+func (a *App) fetchDir(h *host, dir string, ignored bool, stamp, sort string) *dirList {
 	fs := &a.side.files
 	key := filesKey(h, dir)
 	l := fs.dirs[key]
@@ -506,7 +549,7 @@ func (a *App) fetchDir(h *host, dir string, ignored bool, stamp string) *dirList
 	gen, cl := fs.gen, h.cl
 	go func() {
 		var res proto.FSList
-		err := cl.Call("fs.list", proto.FSListParams{Dir: dir, Hidden: true, Ignored: ignored}, &res)
+		err := cl.Call("fs.list", proto.FSListParams{Dir: dir, Hidden: true, Ignored: ignored, Sort: sort}, &res)
 		a.update(func() {
 			l.busy, l.fetched, l.stamp, l.gen = false, time.Now(), stamp, gen
 			if err != nil {

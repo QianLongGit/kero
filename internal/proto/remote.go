@@ -112,6 +112,10 @@ type (
 		Hidden bool   `json:"hidden,omitempty"` // dotfiles too
 		// Ignored marks the entries git ignores (FSEntry.Ignored).
 		Ignored bool `json:"ignored,omitempty"`
+		// Sort asks for name-asc, name-desc, mtime-asc or mtime-desc;
+		// folders always come first, and an empty value keeps the default
+		// case-insensitive name order.
+		Sort string `json:"sort,omitempty"`
 	}
 	FSList struct {
 		Dir     string    `json:"dir"` // absolute, cleaned

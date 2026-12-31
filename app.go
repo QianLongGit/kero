@@ -73,6 +73,9 @@ type prefs struct {
 	// row, and the viewer keeps what it shows. What a double click opens
 	// is the file-open setting's to say.
 	FilesPreview *bool `json:"filesPreview,omitempty"`
+	// FilesSort is the Files tab's global order: name-asc, name-desc,
+	// mtime-asc or mtime-desc. Empty keeps the default name ascending.
+	FilesSort string `json:"filesSort,omitempty"`
 	// EndedOpen and ArchivedOpen tell the sidebar's sections of the
 	// agents' ended conversations unfolded (session-history).
 	EndedOpen    bool `json:"endedOpen,omitempty"`

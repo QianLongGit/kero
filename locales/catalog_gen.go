@@ -4498,6 +4498,56 @@ func (msgs Messages) ChangesShowDiffs() string {
 	return Catalog.Format(msgs.locale, "changesShowDiffs", nil)
 }
 
+// FilesSort says "Sort Files"
+// in the language the app shows.
+func FilesSort() string { return In(i18n.Locale()).FilesSort() }
+
+// FilesSort says "Sort Files"
+// in the language of msgs.
+func (msgs Messages) FilesSort() string {
+	return Catalog.Format(msgs.locale, "filesSort", nil)
+}
+
+// FilesSortNameAsc says "Name Ascending"
+// in the language the app shows.
+func FilesSortNameAsc() string { return In(i18n.Locale()).FilesSortNameAsc() }
+
+// FilesSortNameAsc says "Name Ascending"
+// in the language of msgs.
+func (msgs Messages) FilesSortNameAsc() string {
+	return Catalog.Format(msgs.locale, "filesSortNameAsc", nil)
+}
+
+// FilesSortNameDesc says "Name Descending"
+// in the language the app shows.
+func FilesSortNameDesc() string { return In(i18n.Locale()).FilesSortNameDesc() }
+
+// FilesSortNameDesc says "Name Descending"
+// in the language of msgs.
+func (msgs Messages) FilesSortNameDesc() string {
+	return Catalog.Format(msgs.locale, "filesSortNameDesc", nil)
+}
+
+// FilesSortModifiedAsc says "Modification Time Ascending"
+// in the language the app shows.
+func FilesSortModifiedAsc() string { return In(i18n.Locale()).FilesSortModifiedAsc() }
+
+// FilesSortModifiedAsc says "Modification Time Ascending"
+// in the language of msgs.
+func (msgs Messages) FilesSortModifiedAsc() string {
+	return Catalog.Format(msgs.locale, "filesSortModifiedAsc", nil)
+}
+
+// FilesSortModifiedDesc says "Modification Time Descending"
+// in the language the app shows.
+func FilesSortModifiedDesc() string { return In(i18n.Locale()).FilesSortModifiedDesc() }
+
+// FilesSortModifiedDesc says "Modification Time Descending"
+// in the language of msgs.
+func (msgs Messages) FilesSortModifiedDesc() string {
+	return Catalog.Format(msgs.locale, "filesSortModifiedDesc", nil)
+}
+
 // FilesCollapseFolders says "Collapse Folders"
 // in the language the app shows.
 func FilesCollapseFolders() string { return In(i18n.Locale()).FilesCollapseFolders() }

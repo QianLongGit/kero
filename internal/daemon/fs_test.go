@@ -8,8 +8,10 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"kero/internal/git"
 	"kero/internal/proto"
@@ -222,6 +224,328 @@ func TestFSListIgnored(t *testing.T) {
 	}
 	if l, err := fsList(proto.FSListParams{Dir: t.TempDir(), Ignored: true}); err != nil || len(l.Entries) != 0 {
 		t.Errorf("outside a worktree: %v, %v", l.Entries, err)
+	}
+}
+
+// fs.list sorts the requested way, folders always first. A folder's
+// modification time is the newest file below it, not its own mtime.
+func TestFSListSort(t *testing.T) {
+	dir := t.TempDir()
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	for _, d := range []string{"old-dir", "new-dir", "empty-dir"} {
+		if err := os.MkdirAll(filepath.Join(dir, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, at := range map[string]time.Time{
+		"z.txt": base.Add(time.Hour),
+		"a.txt": base,
+		"m.txt": base.Add(2 * time.Hour),
+	} {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(p, at, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	oldFile := filepath.Join(dir, "old-dir", "child.txt")
+	if err := os.WriteFile(oldFile, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(oldFile, base.Add(time.Minute), base.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	nestedFile := filepath.Join(dir, "new-dir", "deeper", "nested.txt")
+	if err := os.MkdirAll(filepath.Dir(nestedFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(nestedFile, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	newest := base.Add(4 * time.Hour)
+	if err := os.Chtimes(nestedFile, newest, newest); err != nil {
+		t.Fatal(err)
+	}
+	// A folder's own mtime must not hide a newer descendant, and an empty
+	// folder falls back to its own mtime.
+	for name, at := range map[string]time.Time{
+		"new-dir":   base,
+		"old-dir":   base.Add(5 * time.Hour),
+		"empty-dir": base.Add(3 * time.Hour),
+	} {
+		p := filepath.Join(dir, name)
+		if err := os.Chtimes(p, at, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	list := func(sort string) []string {
+		l, err := fsList(proto.FSListParams{Dir: dir, Sort: sort})
+		if err != nil {
+			t.Fatal(err)
+		}
+		names := make([]string, len(l.Entries))
+		for i, e := range l.Entries {
+			names[i] = e.Name
+		}
+		return names
+	}
+	for sort, want := range map[string][]string{
+		"":           {"empty-dir", "new-dir", "old-dir", "a.txt", "m.txt", "z.txt"},
+		"name-asc":   {"empty-dir", "new-dir", "old-dir", "a.txt", "m.txt", "z.txt"},
+		"name-desc":  {"old-dir", "new-dir", "empty-dir", "z.txt", "m.txt", "a.txt"},
+		"mtime-asc":  {"old-dir", "empty-dir", "new-dir", "a.txt", "z.txt", "m.txt"},
+		"mtime-desc": {"new-dir", "empty-dir", "old-dir", "m.txt", "z.txt", "a.txt"},
+	} {
+		if got := list(sort); !slices.Equal(got, want) {
+			t.Errorf("sort %q: got %v, want %v", sort, got, want)
+		}
+	}
+}
+
+// Dependency and SDK directories do not contribute their contents to a
+// folder's modification time, while remaining visible in the listing.
+func TestFSListSortIgnoresDependencyDirs(t *testing.T) {
+	dir := t.TempDir()
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	write := func(p string, at time.Time) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(p, at, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	work := filepath.Join(dir, "work")
+	other := filepath.Join(dir, "other")
+	write(filepath.Join(work, "main.go"), base.Add(time.Hour))
+	write(filepath.Join(work, "src", "main.go"), base.Add(time.Hour))
+	for _, d := range []string{
+		".git", ".hg", ".svn", "node_modules", ".npm", ".yarn", ".pnpm-store",
+		"vendor", ".cargo", ".rustup", "target", "pkg/mod", ".cache",
+		".venv", "__pycache__", ".gradle", ".m2", ".sdkman",
+	} {
+		write(filepath.Join(work, filepath.FromSlash(d), "ignored.txt"), base.Add(10*time.Hour))
+	}
+	write(filepath.Join(other, "main.go"), base.Add(2*time.Hour))
+	for _, d := range []string{work, other, filepath.Join(work, "src")} {
+		if err := os.Chtimes(d, base, base); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// node_modules is a listed folder, but its own mtime, not its dependencies'
+	// newer files, is its sort time.
+	nodeModules := filepath.Join(work, "node_modules")
+	if err := os.Chtimes(nodeModules, base.Add(-time.Hour), base.Add(-time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+
+	list := func(p, sort string) []string {
+		l, err := fsList(proto.FSListParams{Dir: p, Sort: sort})
+		if err != nil {
+			t.Fatal(err)
+		}
+		names := make([]string, len(l.Entries))
+		for i, e := range l.Entries {
+			names[i] = e.Name
+		}
+		return names
+	}
+	if got, want := strings.Join(list(dir, "mtime-desc"), ","), "other,work"; got != want {
+		t.Errorf("mtime-desc: got %s, want %s", got, want)
+	}
+	got := list(work, "mtime-desc")
+	if src, dep := slices.Index(got, "src"), slices.Index(got, "node_modules"); src < 0 || dep < 0 || src > dep {
+		t.Errorf("dependency folder order: got %v, want src before node_modules", got)
+	}
+}
+
+// A symlinked directory is not followed while finding a folder's newest
+// descendant, so a link cycle cannot make the listing scan forever.
+func TestFSListSortDoesNotFollowSymlinkDirectories(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink creation needs privileges on Windows")
+	}
+	dir := t.TempDir()
+	folder := filepath.Join(dir, "folder")
+	if err := os.Mkdir(folder, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(folder, "child.txt")
+	if err := os.WriteFile(file, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	at := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	if err := os.Chtimes(file, at, at); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(folder, filepath.Join(folder, "loop")); err != nil {
+		t.Fatal(err)
+	}
+	l, err := fsList(proto.FSListParams{Dir: dir, Sort: "mtime-desc"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(l.Entries) != 1 || l.Entries[0].Name != "folder" {
+		t.Fatalf("listed %+v", l.Entries)
+	}
+}
+
+// An unreadable nested folder contributes its own time to its parent's
+// maximum, rather than disappearing from the scan.
+func TestFSListSortUnreadableNestedFolderFallback(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("permissions are Unix's")
+	}
+	dir := t.TempDir()
+	folder := filepath.Join(dir, "folder")
+	other := filepath.Join(dir, "other")
+	unreadable := filepath.Join(folder, "unreadable")
+	for _, d := range []string{folder, other, unreadable} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	child := filepath.Join(folder, "child.txt")
+	if err := os.WriteFile(child, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	for p, at := range map[string]time.Time{
+		child:      base.Add(time.Hour),
+		folder:     base,
+		other:      base.Add(2 * time.Hour),
+		unreadable: base.Add(3 * time.Hour),
+	} {
+		if err := os.Chtimes(p, at, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Chmod(unreadable, 0); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(unreadable, 0o755)
+	if _, err := os.ReadDir(unreadable); err == nil {
+		t.Skip("this user can read a directory without permission bits")
+	}
+	list := func(sort string) []string {
+		l, err := fsList(proto.FSListParams{Dir: dir, Sort: sort})
+		if err != nil {
+			t.Fatal(err)
+		}
+		names := make([]string, len(l.Entries))
+		for i, e := range l.Entries {
+			names[i] = e.Name
+		}
+		return names
+	}
+	for sort, want := range map[string][]string{
+		"mtime-asc":  {"other", "folder"},
+		"mtime-desc": {"folder", "other"},
+	} {
+		if got := list(sort); !slices.Equal(got, want) {
+			t.Errorf("sort %q: got %v, want %v", sort, got, want)
+		}
+	}
+}
+
+// A symlink to a directory is not a descendant file, and its target is not
+// walked while finding a folder's newest file.
+func TestFSListSortDoesNotCountSymlinkedDirectory(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink creation needs privileges on Windows")
+	}
+	dir := t.TempDir()
+	folder := filepath.Join(dir, "folder")
+	other := filepath.Join(dir, "other")
+	target := t.TempDir()
+	for _, d := range []string{folder, other} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	child := filepath.Join(folder, "child.txt")
+	targetFile := filepath.Join(target, "target.txt")
+	for _, p := range []string{child, targetFile} {
+		if err := os.WriteFile(p, nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	now := time.Now()
+	for p, at := range map[string]time.Time{
+		child:      now.Add(-2 * time.Hour),
+		targetFile: now,
+		folder:     now.Add(-3 * time.Hour),
+		other:      now.Add(-time.Hour),
+	} {
+		if err := os.Chtimes(p, at, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(target, filepath.Join(folder, "link")); err != nil {
+		t.Fatal(err)
+	}
+	list := func(sort string) []string {
+		l, err := fsList(proto.FSListParams{Dir: dir, Sort: sort})
+		if err != nil {
+			t.Fatal(err)
+		}
+		names := make([]string, len(l.Entries))
+		for i, e := range l.Entries {
+			names[i] = e.Name
+		}
+		return names
+	}
+	for sort, want := range map[string][]string{
+		"mtime-asc":  {"folder", "other"},
+		"mtime-desc": {"other", "folder"},
+	} {
+		if got := list(sort); !slices.Equal(got, want) {
+			t.Errorf("sort %q: got %v, want %v", sort, got, want)
+		}
+	}
+}
+
+// An unreadable folder keeps its own modification time for sorting without
+// turning the listing into an error.
+func TestFSListSortUnreadableFolderFallback(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("permissions are Unix's")
+	}
+	dir := t.TempDir()
+	empty := filepath.Join(dir, "empty")
+	unreadable := filepath.Join(dir, "unreadable")
+	for _, d := range []string{empty, unreadable} {
+		if err := os.Mkdir(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	if err := os.Chtimes(empty, base, base); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(unreadable, base.Add(time.Hour), base.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(unreadable, 0); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(unreadable, 0o755)
+	if _, err := os.ReadDir(unreadable); err == nil {
+		t.Skip("this user can read a directory without permission bits")
+	}
+	l, err := fsList(proto.FSListParams{Dir: dir, Sort: "mtime-desc"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(l.Entries) != 2 || l.Entries[0].Name != "unreadable" || l.Entries[1].Name != "empty" {
+		t.Fatalf("listed %+v", l.Entries)
 	}
 }
 
