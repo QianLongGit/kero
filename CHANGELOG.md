@@ -1,5 +1,15 @@
 # Changelog
 
+## 2.3.43
+
+- **Sort the Files tab** by name or modification time, ascending or
+  descending. Folders stay first, and a folder's time follows its newest
+  file, leaving out VCS, SDK, dependency and package-manager trees such
+  as `.git`, `node_modules`, `vendor`, `target`, and their caches. The
+  choice is global and remembered across restarts. The listing runs in
+  each machine's daemon — update remote hosts (`kero hosts install
+  <name>`) to get the sort there too.
+
 ## 2.3.42
 
 - **Agents that started before Kero's hook was installed now bind to
